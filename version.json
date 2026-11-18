@@ -1,0 +1,6 @@
+{
+  "name": "Portal System - AV Toolkit",
+  "version": "2.0.2",
+  "package": "Portal_System_AV_Toolkit_2.0.2.zip",
+  "notes": "Q-SYS: active discovery queries (same format as Q-SYS software, ports 2467/2468); listens on every adapter."
+}
