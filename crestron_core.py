@@ -56,7 +56,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "Portal System - AV Toolkit"
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.1.1"
 APP_ID = "PortalSystemAVToolkit"
 
 CRESTRON_DISCOVERY_PORT = 41794
@@ -115,6 +115,9 @@ class Device:
     notes: str = ""
     username: str = ""        # per-device login override (password lives in keyring)
     protocol: str = "auto"    # auto / ssh / ctp
+    last_protocol: str = ""   # what worked last time in auto mode (tried first next time)
+    category: str = ""        # Control / Camera / Access control / Audio / DSP ...
+    found_by: str = ""        # CIP / QDP / ONVIF / UPnP / Bonjour / MAC / Manual
     firmware_flag: str = ""   # "", "OK", "OUTDATED"
 
     @property
@@ -192,7 +195,8 @@ def parse_discovery_reply(data: bytes, ip: str) -> Device | None:
         if not desc:
             desc = next((s for s in strings if "[" in s or "@E-" in s), strings[-1] if strings else "")
     info = parse_description(desc)
-    return Device(ip=ip, hostname=hostname, description=desc, vendor="Crestron", **info)
+    return Device(ip=ip, hostname=hostname, description=desc, vendor="Crestron", category="Control",
+                  found_by="CIP", **info)
 
 
 # --------------------------------------------------------------------------
@@ -429,7 +433,7 @@ def parse_qdp(data: bytes, ip: str) -> Device | None:
         firmware=g(node, "version") or g(node, "firmware"),
         mac=g(node, "lan_a_mac").lower(),
         description=" | ".join(x for x in extras if x) or g(node, "type"),
-        vendor="Q-SYS",
+        vendor="Q-SYS", category="Audio / DSP", found_by="QDP",
     )
 
 
@@ -1231,16 +1235,29 @@ class SSHSession(ConsoleSession):
             raise ConsoleError(
                 f"SSH host key for {self.host} CHANGED. If the device was replaced or reset, remove "
                 f"its line from {kh} and try again.") from e
-        except paramiko.AuthenticationException:
-            # Some firmware only offers keyboard-interactive
-            try:
-                t = client.get_transport()
-                if t is None:
-                    raise
-                t.auth_interactive(self.username, lambda title, instr, prompts: [self.password] * len(prompts))
-            except Exception as e:
+        except paramiko.AuthenticationException as first:
+            # Password auth was refused. Try what else the device may allow:
+            #  - "none": devices with authentication turned off may accept no credentials
+            #  - keyboard-interactive: some firmware only offers this
+            t = client.get_transport()
+            user = self.username or "crestron"
+            ok = False
+            if t is not None and t.is_active():
+                for attempt in ("none", "interactive"):
+                    try:
+                        if attempt == "none":
+                            t.auth_none(user)
+                        else:
+                            t.auth_interactive(user, lambda title, instr, prompts: [self.password] * len(prompts))
+                        ok = t.is_authenticated()
+                    except Exception:  # noqa: BLE001
+                        ok = False
+                    if ok:
+                        break
+            if not ok:
                 client.close()
-                raise ConsoleError("SSH login failed (bad username/password)") from e
+                hint = "" if self.password else " - no password is set; if authentication is off, CTP is used instead"
+                raise ConsoleError(f"SSH login failed (bad username/password){hint}") from first
         except Exception as e:
             client.close()
             raise ConsoleError(f"SSH connect to {self.host}:{port} failed: {e}") from e
@@ -1251,7 +1268,7 @@ class SSHSession(ConsoleSession):
         return self
 
     def _send(self, data: str) -> None:
-        self.chan.send(data)
+        self.chan.send(data.encode("utf-8"))
 
     def _recv(self, wait: float) -> str:
         end = time.time() + wait
@@ -1292,19 +1309,33 @@ def open_session(dev: Device, creds: CredentialStore, settings: Settings,
     elif proto == "ctp":
         order = ["ctp"]
     else:
-        order = ["ssh", "ctp"] if paramiko is not None else ["ctp"]
-    last: Exception | None = None
+        # No password = authentication is probably off. Those processors answer CTP without a
+        # login, so try CTP first; with a password, SSH first (required once auth is on).
+        order = ["ctp", "ssh"] if not pw else ["ssh", "ctp"]
+        if paramiko is None:
+            order = ["ctp"]
+        if dev.last_protocol in order:                       # what worked last time goes first
+            order.remove(dev.last_protocol)
+            order.insert(0, dev.last_protocol)
+    errors: list[str] = []
     for p in order:
         try:
             if p == "ssh":
-                return SSHSession(dev.ip, user, pw, int(settings.data.get("ssh_port", 22)), tmo, errs).connect()
-            return CTPSession(dev.ip, user, pw, int(settings.data.get("ctp_port", CRESTRON_CTP_PORT)),
-                              tmo, errs).connect()
+                sess: ConsoleSession = SSHSession(dev.ip, user, pw, int(settings.data.get("ssh_port", 22)),
+                                                  tmo, errs).connect()
+            else:
+                sess = CTPSession(dev.ip, user, pw, int(settings.data.get("ctp_port", CRESTRON_CTP_PORT)),
+                                  tmo, errs).connect()
+            if proto not in ("ssh", "ctp"):
+                dev.last_protocol = p
+            return sess
         except ConsoleError as e:
-            last = e
-            if "login failed" in str(e).lower() or "changed" in str(e).lower():
+            errors.append(f"{p.upper()}: {e}")
+            if "changed" in str(e).lower():      # host key changed: stop, don't silently fall back
                 break
-    raise ConsoleError(str(last) if last else "Could not connect")
+    if len(errors) == 1:
+        raise ConsoleError(errors[0].split(": ", 1)[1])
+    raise ConsoleError("Couldn't connect.\n" + "\n".join(errors))
 
 
 # --------------------------------------------------------------------------
@@ -1472,7 +1503,7 @@ def delete_template(t: dict) -> None:
 # Import / export
 # --------------------------------------------------------------------------
 
-EXPORT_COLS = ["vendor", "hostname", "ip", "mac", "model", "firmware", "firmware_flag", "build_date",
+EXPORT_COLS = ["vendor", "category", "found_by", "hostname", "ip", "mac", "model", "firmware", "firmware_flag", "build_date",
                "serial", "online", "first_seen", "last_seen", "notes", "description"]
 
 
@@ -1538,7 +1569,7 @@ def tcp_open(host: str, port: int, timeout: float = 1.0) -> bool:
 def port_scan(host: str) -> dict[str, bool]:
     ports = {"SSH 22": 22, "HTTP 80": 80, "HTTPS 443": 443, "CIP 41794": 41794,
              "CTP 41795": 41795, "Secure CIP 41796": 41796, "Secure CTP 41797": 41797,
-             "Q-SYS QRC 1710": 1710}
+             "Q-SYS QRC 1710": 1710, "RTSP 554": 554, "HTTP-alt 8080": 8080}
     with ThreadPoolExecutor(max_workers=len(ports)) as ex:
         futs = {name: ex.submit(tcp_open, host, p) for name, p in ports.items()}
         return {name: f.result() for name, f in futs.items()}

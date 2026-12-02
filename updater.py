@@ -24,7 +24,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+FROZEN = bool(getattr(sys, "frozen", False))                 # running as PortalAVToolkit.exe
+APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))             # where version.json / icons live
 APP_FILE_TYPES = {".py", ".pyw", ".md", ".txt", ".json", ".ico", ".png", ".bat", ".ps1"}
 NEVER_COPY = {"proxy_host_key"}
 
@@ -35,7 +37,8 @@ def _ver(v: str) -> tuple:
 
 def current_version(app_dir: Path = APP_DIR) -> str:
     try:
-        return json.loads((app_dir / "version.json").read_text())["version"]
+        base = RES_DIR if (FROZEN and app_dir == APP_DIR) else app_dir
+        return json.loads((base / "version.json").read_text())["version"]
     except Exception:  # noqa: BLE001
         import crestron_core
         return crestron_core.APP_VERSION
@@ -53,14 +56,19 @@ def check(source: str) -> dict:
     """Return {"latest", "current", "newer", "package", "notes"} for an update source."""
     info = json.loads(_read(source, "version.json"))
     cur = current_version()
+    package = info.get("installer", "") if FROZEN else info.get("package", "")
+    if FROZEN and not package:
+        raise ValueError("The update source has no Setup .exe listed (version.json 'installer'). "
+                         "Build it with build_exe.bat.")
     return {"latest": info.get("version", "0"), "current": cur,
             "newer": _ver(info.get("version", "0")) > _ver(cur),
-            "package": info.get("package", ""), "notes": info.get("notes", "")}
+            "package": package, "notes": info.get("notes", "")}
 
 
 def download(source: str, package: str) -> Path:
     data = _read(source, package)
-    dest = Path(tempfile.gettempdir()) / f"portal_update_{int(time.time())}.zip"
+    suffix = Path(package).suffix or ".zip"
+    dest = Path(tempfile.gettempdir()) / f"portal_update_{int(time.time())}{suffix}"
     dest.write_bytes(data)
     return dest
 
@@ -120,7 +128,21 @@ def install_requirements(app_dir: Path = APP_DIR, progress=print) -> str:
     return msg
 
 
+def run_installer(exe: str | Path) -> None:
+    """Installed .exe version: start the new Setup silently. It closes this app, updates the files
+    where the app is installed (same AppId -> same folder) and starts it again."""
+    exe = Path(exe)
+    if exe.suffix.lower() != ".exe":
+        raise ValueError("This copy was installed with the Setup .exe - choose the new "
+                         "Portal_System_AV_Toolkit_Setup_<version>.exe to update it.")
+    subprocess.Popen([str(exe), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
+                     creationflags=0x00000008 if os.name == "nt" else 0)
+
+
 def restart(app_dir: Path = APP_DIR) -> None:
+    if FROZEN:
+        subprocess.Popen([sys.executable], cwd=str(app_dir), creationflags=0x00000008 if os.name == "nt" else 0)
+        return
     launcher = app_dir / "portal_toolkit.pyw"
     target = launcher if launcher.exists() else app_dir / "crestron_toolkit.py"
     kw = {"creationflags": 0x00000008} if os.name == "nt" else {"start_new_session": True}   # DETACHED_PROCESS

@@ -54,11 +54,9 @@ def cli_discover(args) -> int:
 
     def show(d: Device):
         seen.append(d)
-        if not args.json and not args.quiet:
-            print(f"{d.vendor:<9} {d.ip:<16} {d.hostname:<24} {d.model:<12} {d.firmware:<20} {d.mac}")
 
     if not args.json:
-        print(f"{'VENDOR':<9} {'IP':<16} {'HOSTNAME':<24} {'MODEL':<12} {'FIRMWARE':<20} MAC")
+        print(f"{'VENDOR':<13} {'TYPE':<16} {'FOUND BY':<22} {'IP':<16} {'HOSTNAME':<24} {'MODEL':<20} MAC")
     stop = threading.Event()
     threads = []
     if args.qsys:
@@ -66,9 +64,26 @@ def cli_discover(args) -> int:
                                                                 "stop_event": stop}, daemon=True)
         t.start()
         threads.append(t)
-    core.discover_crestron(timeout=args.timeout, unicast_targets=targets, on_device=show)
+    srcs = [k for k, on in (("onvif", args.onvif or args.cameras), ("mdns", args.bonjour or args.cameras),
+                            ("ssdp", args.upnp or args.cameras), ("mac", args.mac or args.cameras)) if on]
+    if srcs:
+        import ipdiscovery
+        t = threading.Thread(target=ipdiscovery.discover, daemon=True, kwargs={
+            "sources": srcs, "timeout": args.timeout + 1, "on_device": show, "stop": stop,
+            "targets": targets, "show_all": args.show_all})
+        t.start()
+        threads.append(t)
+    if not args.no_crestron:
+        core.discover_crestron(timeout=args.timeout, unicast_targets=targets, on_device=show)
     for t in threads:
         t.join()
+    import ipdiscovery
+    seen = ipdiscovery.merge_devices(seen)
+    seen.sort(key=lambda d: (d.vendor, tuple(int(x) for x in d.ip.split(".")) if d.ip.count(".") == 3 else ()))
+    if not args.json and not args.quiet:
+        for d in seen:
+            print(f"{d.vendor:<13} {d.category:<16} {d.found_by:<22} {d.ip:<16} {d.hostname[:24]:<24} "
+                  f"{d.model[:20]:<20} {d.mac}")
     rules = core.Settings().data.get("firmware_rules", {})
     for d in seen:
         d.firmware_flag = core.check_firmware(d, rules)
@@ -161,7 +176,14 @@ def build_cli() -> argparse.ArgumentParser:
     d = sub.add_parser("discover", help="find devices")
     d.add_argument("-t", "--timeout", type=float, default=3.0)
     d.add_argument("-s", "--sweep", help="also unicast-probe e.g. 10.0.20.0/24,10.0.30.10-50")
-    d.add_argument("--qsys", action="store_true", help="also listen for Q-SYS (experimental)")
+    d.add_argument("--qsys", action="store_true", help="also find Q-SYS Cores")
+    d.add_argument("--cameras", action="store_true", help="ONVIF + Bonjour + UPnP + MAC (Axis, Avigilon, Verkada, Gallagher...)")
+    d.add_argument("--onvif", action="store_true", help="ONVIF WS-Discovery")
+    d.add_argument("--bonjour", action="store_true", help="Axis Bonjour (mDNS)")
+    d.add_argument("--upnp", action="store_true", help="UPnP/SSDP")
+    d.add_argument("--mac", action="store_true", help="identify by MAC prefix (local subnet)")
+    d.add_argument("--no-crestron", action="store_true", help="skip Crestron discovery")
+    d.add_argument("--show-all", action="store_true", help="UPnP/MAC: include unknown brands")
     d.add_argument("--csv", help="save results to CSV")
     d.add_argument("--json", action="store_true")
     d.add_argument("-q", "--quiet", action="store_true")
@@ -203,7 +225,8 @@ def run_gui() -> int:
               "(Windows/macOS python.org installers include it).", file=sys.stderr)
         return 1
 
-    COLS = [("vendor", "Vendor", 70), ("hostname", "Hostname", 170), ("ip", "IP Address", 115),
+    COLS = [("vendor", "Vendor", 80), ("category", "Type", 105), ("found_by", "Found by", 95),
+            ("hostname", "Hostname", 170), ("ip", "IP Address", 115),
             ("mac", "MAC", 125), ("model", "Model", 100), ("firmware", "Firmware", 150),
             ("firmware_flag", "FW Check", 80), ("build_date", "Build Date", 95),
             ("serial", "TSID/Serial", 90), ("online", "Status", 65), ("last_seen", "Last Seen", 135),
@@ -422,13 +445,29 @@ def run_gui() -> int:
             self.worker.run(lambda: updater.check(src), done, err)
 
         def update_from_file(self):
-            p = filedialog.askopenfilename(title="Choose the update zip",
-                                           filetypes=[("Portal System update", "*.zip")])
+            import updater
+            if updater.FROZEN:
+                p = filedialog.askopenfilename(title="Choose the new Setup .exe",
+                                               filetypes=[("Portal System Setup", "*.exe")])
+            else:
+                p = filedialog.askopenfilename(title="Choose the update zip",
+                                               filetypes=[("Portal System update", "*.zip")])
             if p:
                 self._install_update(p)
 
         def _install_update(self, zip_path):
             import updater
+            if updater.FROZEN:                      # installed from Setup.exe: let the new Setup do it
+                try:
+                    if not messagebox.askyesno("Install update", "The app will close, update, and start again. "
+                                               "Continue?"):
+                        return
+                    updater.run_installer(zip_path)
+                except Exception as e:  # noqa: BLE001
+                    messagebox.showerror("Update", str(e))
+                    return
+                self._on_close()
+                return
             self.busy_start("Installing update…")
 
             def done(res):
@@ -510,8 +549,39 @@ def run_gui() -> int:
             ttk.Label(bar, text="Sweep ranges:").pack(side="left")
             self.sweep_var = tk.StringVar(value=self.settings.data.get("sweep_ranges", ""))
             ttk.Entry(bar, textvariable=self.sweep_var, width=30).pack(side="left", padx=4)
-            self.qsys_var = tk.BooleanVar(value=bool(self.settings.data.get("include_qsys")))
-            ttk.Checkbutton(bar, text="Q-SYS (beta)", variable=self.qsys_var).pack(side="left", padx=6)
+            src = self.settings.data.get("discovery_sources") or {}
+            self.src_vars = {
+                "crestron": tk.BooleanVar(value=src.get("crestron", True)),
+                "qsys": tk.BooleanVar(value=src.get("qsys", bool(self.settings.data.get("include_qsys")))),
+                "onvif": tk.BooleanVar(value=src.get("onvif", False)),
+                "mdns": tk.BooleanVar(value=src.get("mdns", False)),
+                "ssdp": tk.BooleanVar(value=src.get("ssdp", False)),
+                "mac": tk.BooleanVar(value=src.get("mac", False)),
+            }
+            self.qsys_var = self.src_vars["qsys"]          # older code paths
+            self.ssdp_all = tk.BooleanVar(value=bool(self.settings.data.get("ssdp_show_all", False)))
+            mb = ttk.Menubutton(bar, text="Search for ▾")
+            sm = tk.Menu(mb, tearoff=0)
+            sm.add_checkbutton(label="Crestron  (CIP autodiscovery)", variable=self.src_vars["crestron"])
+            sm.add_checkbutton(label="Q-SYS  (QDP)", variable=self.src_vars["qsys"])
+            sm.add_separator()
+            sm.add_checkbutton(label="ONVIF cameras  (Axis, Avigilon, most IP cameras/NVRs)",
+                               variable=self.src_vars["onvif"])
+            sm.add_checkbutton(label="Axis  (Bonjour)", variable=self.src_vars["mdns"])
+            sm.add_checkbutton(label="UPnP devices  (Axis and others)", variable=self.src_vars["ssdp"])
+            sm.add_checkbutton(label="Identify by MAC  (Verkada, Gallagher, Axis, Avigilon…, this subnet)",
+                               variable=self.src_vars["mac"])
+            sm.add_separator()
+            sm.add_command(label="Cameras & security: tick all of the above", command=self._sources_cameras)
+            sm.add_command(label="Everything", command=lambda: [v.set(True) for v in self.src_vars.values()])
+            sm.add_command(label="Crestron only", command=lambda: [v.set(k == "crestron")
+                                                                    for k, v in self.src_vars.items()])
+            sm.add_separator()
+            sm.add_checkbutton(label="Show every UPnP / MAC device, not just known brands", variable=self.ssdp_all)
+            sm.add_command(label="Edit MAC brand list…", command=lambda: self._open_path(
+                core.config_dir() / "oui_vendors.json"))
+            mb["menu"] = sm
+            mb.pack(side="left", padx=6)
             ttk.Label(bar, text="Auto-refresh (s):").pack(side="left", padx=(8, 2))
             self.auto_var = tk.IntVar(value=int(self.settings.data.get("auto_refresh_seconds", 0)))
             ttk.Spinbox(bar, from_=0, to=3600, increment=30, width=6, textvariable=self.auto_var,
@@ -522,6 +592,10 @@ def run_gui() -> int:
             ttk.Entry(bar, textvariable=self.filter_var, width=22).pack(side="left", padx=4)
             self.count_var = tk.StringVar(value="0 devices")
             ttk.Label(bar, textvariable=self.count_var).pack(side="right")
+
+        def _sources_cameras(self):
+            for k in ("onvif", "mdns", "ssdp", "mac"):
+                self.src_vars[k].set(True)
 
         def _reload_ifaces(self):
             self.ifaces = core.list_interfaces()
@@ -670,10 +744,15 @@ def run_gui() -> int:
                         break
             if existing:
                 for f in ("ip", "hostname", "model", "firmware", "build_date", "serial", "mac",
-                          "description", "vendor"):
+                          "description", "vendor", "category"):
                     v = getattr(dev, f)
-                    if v:
+                    if v and not (f in ("hostname", "model", "description") and getattr(existing, f)
+                                  and dev.found_by in ("MAC", "UPnP")):   # weaker sources don't overwrite
                         setattr(existing, f, v)
+                if dev.found_by:
+                    seen = [x for x in existing.found_by.split(", ") if x]
+                    if dev.found_by not in seen:
+                        existing.found_by = ", ".join(seen + [dev.found_by])
                 existing.last_seen = dev.last_seen
                 existing.online = True
                 dev = existing
@@ -698,14 +777,23 @@ def run_gui() -> int:
                 messagebox.showerror("Sweep range", str(e))
                 return
             self.settings.data["sweep_ranges"] = self.sweep_var.get()
-            self.settings.data["include_qsys"] = bool(self.qsys_var.get())
+            self.settings.data["discovery_sources"] = {k: bool(v.get()) for k, v in self.src_vars.items()}
+            self.settings.data["include_qsys"] = bool(self.src_vars["qsys"].get())
+            self.settings.data["ssdp_show_all"] = bool(self.ssdp_all.get())
             self.settings.save()
+            chosen = [k for k, v in self.src_vars.items() if v.get()]
+            if not chosen:
+                messagebox.showinfo("Discover", "Nothing to search for - tick something under 'Search for'.")
+                return
             self.discovering = True
             self.stop_event.clear()
             self.disc_btn.config(text="Stop")
             timeout = float(self.settings.data.get("discovery_timeout", 3.0))
             ifaces = self._selected_ifaces()
-            include_q = self.qsys_var.get()
+            include_q = "qsys" in chosen
+            include_c = "crestron" in chosen
+            ip_sources = [k for k in ("onvif", "mdns", "ssdp", "mac") if k in chosen]
+            show_all = bool(self.ssdp_all.get())
             sender = self.settings.data.get("sender_name") or None
             self.busy_start(f"Discovering on {len(ifaces)} adapter(s)"
                             + (f", sweeping {len(targets)} IPs" if targets else "") + "…")
@@ -719,8 +807,17 @@ def run_gui() -> int:
                                                  "stop_event": self.stop_event}, daemon=True)
                     t.start()
                     ths.append(t)
-                found = core.discover_crestron(ifaces, timeout, targets, on_device=on_dev,
-                                               sender_name=sender, stop_event=self.stop_event)
+                if ip_sources:
+                    import ipdiscovery
+                    t = threading.Thread(target=ipdiscovery.discover, daemon=True, kwargs={
+                        "sources": ip_sources, "interfaces": ifaces, "timeout": timeout + 1, "on_device": on_dev,
+                        "stop": self.stop_event, "targets": targets, "show_all": show_all})
+                    t.start()
+                    ths.append(t)
+                found = []
+                if include_c:
+                    found = core.discover_crestron(ifaces, timeout, targets, on_device=on_dev,
+                                                   sender_name=sender, stop_event=self.stop_event)
                 for t in ths:
                     t.join()
                 return len(found)
@@ -729,8 +826,12 @@ def run_gui() -> int:
                 self.discovering = False
                 self.disc_btn.config(text="Discover (F5)")
                 self.busy_end()
-                self.status.set(f"Discovery finished: {n} Crestron repl{'y' if n == 1 else 'ies'} "
-                                f"at {time.strftime('%H:%M:%S')}.  {core.environment_summary()}")
+                by = {}
+                for d in self.devices.values():
+                    if d.online:
+                        by[d.vendor or "?"] = by.get(d.vendor or "?", 0) + 1
+                summary = ", ".join(f"{n} {v}" for v, n in sorted(by.items(), key=lambda x: -x[1])) or "nothing"
+                self.status.set(f"Discovery finished at {time.strftime('%H:%M:%S')}: {summary}.")
 
             def err(e):
                 self.discovering = False
@@ -785,8 +886,15 @@ def run_gui() -> int:
             self.refresh_tree()
 
         # ---------------- device actions ----------------
+        @staticmethod
+        def _is_crestron(d: Device) -> bool:
+            return d.vendor in ("Crestron", "Manual", "") or d.found_by.startswith("CIP")
+
         def open_selected(self):
             for d in self._need_selection()[:6]:
+                if not self._is_crestron(d):            # cameras, access control, Q-SYS: open their web page
+                    self._web(d)
+                    continue
                 w = self.device_windows.get(d.key)
                 if w and w.top.winfo_exists():
                     w.top.lift()
@@ -800,7 +908,11 @@ def run_gui() -> int:
 
         def debug_selected(self):
             """Right-click → Signal Debugger: open it for the device and connect straight away."""
-            for d in self._need_selection()[:3]:
+            sel = self._need_selection()
+            crestron = [d for d in sel if self._is_crestron(d)]
+            if sel and not crestron:
+                messagebox.showinfo("Signal Debugger", "The Signal Debugger is for Crestron processors.")
+            for d in crestron[:3]:
                 self.open_signal_debugger(d.ip, d.hostname or d.ip, self._sftp_opener(d.ip), autoconnect=True)
 
         def _sftp_opener(self, ip):
@@ -844,7 +956,13 @@ def run_gui() -> int:
 
         def open_web(self):
             for d in self._need_selection()[:6]:
-                webbrowser.open(f"https://{d.ip}/")
+                self._web(d)
+
+        @staticmethod
+        def _web(d: Device):
+            # Crestron and Q-SYS serve HTTPS; most cameras answer on http and redirect if needed
+            scheme = "https" if d.vendor in ("Crestron", "Q-SYS") else "http"
+            webbrowser.open(f"{scheme}://{d.ip}/")
 
         def copy_field(self, f):
             s = self.selected()

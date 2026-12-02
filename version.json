@@ -1,6 +1,6 @@
 {
   "name": "Portal System - AV Toolkit",
-  "version": "2.0.2",
-  "package": "Portal_System_AV_Toolkit_2.0.2.zip",
-  "notes": "Q-SYS: active discovery queries (same format as Q-SYS software, ports 2467/2468); listens on every adapter."
+  "version": "2.1.1",
+  "package": "Portal_System_AV_Toolkit_2.1.1.zip",
+  "notes": "Adds build_exe.bat + installer.iss: builds a standalone PortalAVToolkit.exe and a Setup .exe (no Python needed on target PCs). In-app updates support Setup .exe."
 }

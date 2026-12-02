@@ -9,10 +9,23 @@ A desktop app that finds Crestron devices on your network and lets you configure
    - Installs to `%LOCALAPPDATA%\Programs\Portal System AV Toolkit` (no admin rights needed), with its own Python environment and libraries.
    - Adds Start menu + Desktop shortcuts and an entry in **Settings → Apps** (uninstall from there).
 
+## Build the .exe installer (recommended)
+
+On any Windows PC with Python 3.10+, double-click **`build_exe.bat`**. It:
+1. makes a private build environment and installs PyInstaller + the app's libraries,
+2. builds `dist\PortalAVToolkit\PortalAVToolkit.exe` (Python is bundled; target PCs don't need Python),
+3. builds **`dist\Portal_System_AV_Toolkit_Setup_<version>.exe`** with Inno Setup 6.3+ (installed for you with `winget` if missing),
+4. writes `dist\version.json` for in-app updates.
+
+The Setup installs per-user (no admin) to `%LOCALAPPDATA%\Programs\Portal System AV Toolkit`, with Start menu / Desktop shortcuts and an Apps & features entry. Running a newer Setup updates that install in place; it also cleans up the older script-based install. Settings are kept.
+
+The .exe isn't code-signed, so Windows SmartScreen may show "Windows protected your PC" the first time: **More info → Run anyway**.
+
 ## Updating
 
 Any of these updates the files **where the app is installed** and keeps your settings, templates and change log:
-- **Help → Install update from file…** and pick the new zip.
+- **Installed from the Setup .exe:** run the newer Setup, or **Help → Install update from file…** and pick it, or **Help → Check for updates…** with the Setup .exe + `version.json` in your update source. The app closes, updates and starts again.
+- **Help → Install update from file…** and pick the new zip (script install).
 - **Help → Check for updates…** if Settings → *Update source* points to a folder, network share or web folder holding the release `version.json` + zip (made with `python build_release.py --out <folder>`).
 - Unzip the new package and run its `install.bat`. It finds the existing install, wherever it is.
 
@@ -31,7 +44,15 @@ To run without installing: `run_toolkit.bat`, or `python crestron_toolkit.py`.
 - Q-SYS Core discovery (beta): a passive QDP listener.
 - Filter box, sortable columns, notes per device, save/open project files, CSV export.
 
-**Per-device window** (double-click a device)
+**Cameras, access control and other IP devices** (toolbar → *Search for ▾*)
+- **ONVIF** WS-Discovery: Axis, Avigilon and most IP cameras / NVRs.
+- **Axis Bonjour** (`_axis-video._tcp`) and **UPnP** (reads model / serial from the device).
+- **Identify by MAC**: brands with no local discovery protocol, by their registered MAC prefix: Verkada (E0:A7:00), Gallagher (00:90:1D, C0:6B:C7), Axis, Avigilon, Avigilon Alta, Crestron, Q-SYS. Same subnet only (MAC addresses don't cross routers). Add your own prefixes in *Search for → Edit MAC brand list*.
+- New **Type** and **Found by** columns; one row per device even when several methods find it. Double-click a camera / controller to open its web page.
+- Command line: `python crestron_toolkit.py discover --cameras` (or `--onvif --bonjour --upnp --mac`).
+- Try it without hardware: `python fake_cameras.py`.
+
+**Per-device window** (double-click a Crestron device)
 - Asks for the login first (if none is saved), then connects and loads Info and all current settings in one pass, with a progress bar showing each command. Discovery, bulk runs and reports show progress in the status bar.
 - **Info:** one-click VER, INFO, IPCONFIG, UPTIME, error log, licenses and more. Save the results as a report.
 - **Settings:** hostname, DHCP/static IP, mask, gateway, DNS, time zone, SNTP, time/date, autodiscovery, web server, SSL.
